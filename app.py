@@ -66,8 +66,7 @@ def init_db():
 
 init_db()
 
-HTML_APP = """
-<!doctype html>
+HTML_APP = """<!doctype html>
 <html>
 <head>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -193,8 +192,7 @@ HTML_APP = """
     loadTracks();
   </script>
 </body>
-</html>
-"""
+</html>"""
 
 
 def format_duration(seconds):
@@ -210,3 +208,126 @@ def serialize_track(row):
     return {
         "id": row["id"],
         "title": row["title"],
+        "artist": row["artist"],
+        "duration": row["duration"],
+        "favorite": bool(row["favorite"]),
+        "stream_url": stream_url,
+    }
+
+
+@app.get("/")
+def home():
+    return render_template_string(HTML_APP)
+
+
+@app.get("/healthz")
+def healthz():
+    return jsonify({"ok": True})
+
+
+@app.get("/api/tracks")
+def api_tracks():
+    with get_db() as conn:
+        rows = conn.execute("SELECT * FROM tracks ORDER BY created_at DESC").fetchall()
+    return jsonify([serialize_track(r) for r in rows])
+
+
+@app.post("/api/tracks/<track_id>/favorite")
+def api_favorite(track_id):
+    payload = request.get_json(silent=True) or {}
+    fav = 1 if payload.get("favorite") else 0
+    with get_db() as conn:
+        cur = conn.execute("UPDATE tracks SET favorite = ? WHERE id = ?", (fav, track_id))
+        if cur.rowcount == 0:
+            return jsonify({"ok": False}), 404
+    return jsonify({"ok": True, "favorite": bool(fav)})
+
+
+@app.get("/api/audio/<track_id>")
+def api_audio(track_id):
+    if not BOT_TOKEN:
+        return jsonify({"error": "BOT_TOKEN not configured"}), 500
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM tracks WHERE id = ?", (track_id,)).fetchone()
+    if not row or row["source_type"] != "telegram":
+        return jsonify({"error": "Track not found"}), 404
+
+    meta = requests.get(
+        f"{TELEGRAM_API}/getFile",
+        params={"file_id": row["source_ref"]},
+        timeout=15,
+    ).json()
+    file_path = (meta.get("result") or {}).get("file_path")
+    if not file_path:
+        return jsonify({"error": "Unable to resolve Telegram file"}), 502
+
+    file_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
+    upstream = requests.get(file_url, stream=True, timeout=30)
+    content_type = upstream.headers.get("Content-Type", "audio/mpeg")
+
+    def generate():
+        for chunk in upstream.iter_content(chunk_size=65536):
+            if chunk:
+                yield chunk
+
+    return Response(generate(), content_type=content_type)
+
+
+@app.post("/webhook")
+def webhook():
+    update = request.get_json(silent=True) or {}
+    msg = update.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    if not chat_id or not BOT_TOKEN:
+        return jsonify({"ok": True})
+
+    text = (msg.get("text") or "").strip()
+    if text in ("/start", "/menu"):
+        requests.post(
+            f"{TELEGRAM_API}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": "Welcome to FoxFM5S! Send an audio file to add it to your library, or open the Mini App:",
+                "reply_markup": {
+                    "keyboard": [[{"text": "Open FoxFM5S Mini", "web_app": {"url": APP_URL}}]],
+                    "resize_keyboard": True,
+                },
+            },
+            timeout=10,
+        )
+        return jsonify({"ok": True})
+
+    audio = msg.get("audio") or msg.get("document")
+    if audio and (msg.get("audio") or (audio.get("mime_type") or "").startswith("audio/")):
+        file_id = audio["file_id"]
+        file_unique_id = audio.get("file_unique_id", file_id[:16])
+        title = audio.get("title") or audio.get("file_name") or "Uploaded Track"
+        artist = audio.get("performer") or "Telegram Upload"
+        duration = format_duration(audio.get("duration"))
+        track_id = f"tg-{file_unique_id}"
+
+        with get_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO tracks (id, title, artist, duration, source_type, source_ref, favorite)
+                VALUES (?, ?, ?, ?, 'telegram', ?, 0)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    artist = excluded.artist,
+                    duration = excluded.duration,
+                    source_ref = excluded.source_ref
+                """,
+                (track_id, title, artist, duration, file_id),
+            )
+
+        requests.post(
+            f"{TELEGRAM_API}/sendMessage",
+            json={"chat_id": chat_id, "text": f"Saved to FoxFM5S library: {title}"},
+            timeout=10,
+        )
+
+    return jsonify({"ok": True})
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)))
